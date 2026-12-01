@@ -1,10 +1,4 @@
-type TimingPhase =
-	| "rate_limit"
-	| "lookup"
-	| "navigation"
-	| "message"
-	| "fetch"
-	| "parse";
+type TimingPhase = "rate_limit" | "db" | "fetch" | "parse";
 
 /** Per-operation elapsed time, including time spent waiting on rejected work. */
 export function createRequestTiming() {

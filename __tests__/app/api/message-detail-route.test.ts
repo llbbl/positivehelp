@@ -44,18 +44,11 @@ beforeEach(() => {
 		now += 5;
 		return null;
 	});
-	const fixtures = [
-		[{ id: 4 }],
-		[{ prevSlug: "before", nextSlug: null }],
-		[detail],
-	];
-	for (const [i, rows] of fixtures.entries()) {
-		vi.mocked(client.execute).mockImplementationOnce(async () => {
-			await Promise.resolve();
-			now += [11, 13, 17][i];
-			return result(rows);
-		});
-	}
+	vi.mocked(client.execute).mockImplementation(async () => {
+		await Promise.resolve();
+		now += 11;
+		return result([{ ...detail, prevSlug: "before", nextSlug: null }]);
+	});
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -69,7 +62,7 @@ describe("message detail timing", () => {
 			navigation: { prevSlug: "before", nextSlug: null },
 		});
 		expect(response.headers.get("Server-Timing")).toBe(
-			"rate_limit;dur=5.0, lookup;dur=11.0, navigation;dur=13.0, message;dur=17.0, total;dur=46.0",
+			"rate_limit;dur=5.0, db;dur=11.0, total;dur=16.0",
 		);
 		const requestId = response.headers.get("X-Message-Request-Id");
 		expect(requestId).toMatch(uuid);
@@ -78,19 +71,24 @@ describe("message detail timing", () => {
 			status: 200,
 			timings: {
 				rate_limit: 5,
-				lookup: 11,
-				navigation: 13,
-				message: 17,
-				total: 46,
+				db: 11,
+				total: 16,
 			},
 		});
-		expect(client.execute).toHaveBeenCalledTimes(3);
-		for (const [i, args] of [["example"], [4, 4], ["example"]].entries()) {
-			expect(client.execute).toHaveBeenNthCalledWith(
-				i + 1,
-				expect.objectContaining({ args }),
-			);
-		}
+		expect(client.execute).toHaveBeenCalledTimes(1);
+		expect(client.execute).toHaveBeenCalledWith(
+			expect.objectContaining({ args: ["example"] }),
+		);
+	});
+
+	it("rejects an empty slug before querying the database", async () => {
+		const response = await run("");
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({ error: "Invalid slug" });
+		expect(response.headers.get("Server-Timing")).toBe(
+			"rate_limit;dur=5.0, total;dur=5.0",
+		);
+		expect(client.execute).not.toHaveBeenCalled();
 	});
 
 	it("preserves rate-limit status, body, and retry headers without querying the DB", async () => {
@@ -125,44 +123,34 @@ describe("message detail timing", () => {
 		expect(missing.status).toBe(404);
 		expect(await missing.json()).toEqual({ error: "Message not found" });
 		expect(missing.headers.get("Server-Timing")).toBe(
-			"rate_limit;dur=5.0, lookup;dur=19.0, total;dur=24.0",
+			"rate_limit;dur=5.0, db;dur=19.0, total;dur=24.0",
 		);
 		expect(missing.headers.get("X-Message-Request-Id")).toMatch(uuid);
 		expect(missing.headers.get("X-Message-Request-Id")).not.toBe(
 			first.headers.get("X-Message-Request-Id"),
 		);
-		expect(client.execute).toHaveBeenCalledTimes(4);
+		expect(client.execute).toHaveBeenCalledTimes(2);
 	});
 
-	it.each([0, 1, 2])(
-		"records the failed read's wait time without exposing its error (read %i)",
-		async (failedIndex) => {
-			vi.mocked(client.execute).mockReset();
-			const rows = [[{ id: 4 }], [{ prevSlug: null, nextSlug: null }]];
-			for (let i = 0; i < failedIndex; i++)
-				vi.mocked(client.execute).mockResolvedValueOnce(result(rows[i]));
-			vi.mocked(client.execute).mockImplementationOnce(async () => {
-				await Promise.resolve();
-				now += 23;
-				throw new Error("private database error");
-			});
-			const response = await run();
-			expect(response.status).toBe(500);
-			expect(await response.json()).toEqual({ error: "Internal server error" });
-			const phase = ["lookup", "navigation", "message"][failedIndex];
-			expect(response.headers.get("Server-Timing")).toContain(
-				`${phase};dur=23.0`,
-			);
-			expect(response.headers.get("Server-Timing")).toContain("total;dur=28.0");
-			expect(response.headers.get("X-Message-Request-Id")).toMatch(uuid);
-			expect(client.execute).toHaveBeenCalledTimes(failedIndex + 1);
-			expect(logger.info).toHaveBeenCalledWith(
-				"message_api_timing",
-				expect.objectContaining({
-					status: 500,
-					timings: expect.objectContaining({ [phase]: 23 }),
-				}),
-			);
-		},
-	);
+	it("records a failed read's wait without putting error details in timing", async () => {
+		vi.mocked(client.execute).mockImplementationOnce(async () => {
+			await Promise.resolve();
+			now += 23;
+			throw new Error("private database error");
+		});
+		const response = await run();
+		expect(response.status).toBe(500);
+		expect(await response.json()).toEqual({ error: "Internal server error" });
+		expect(response.headers.get("Server-Timing")).toBe(
+			"rate_limit;dur=5.0, db;dur=23.0, total;dur=28.0",
+		);
+		const requestId = response.headers.get("X-Message-Request-Id");
+		expect(requestId).toMatch(uuid);
+		expect(client.execute).toHaveBeenCalledTimes(1);
+		expect(logger.info).toHaveBeenCalledWith("message_api_timing", {
+			requestId,
+			status: 500,
+			timings: { rate_limit: 5, db: 23, total: 28 },
+		});
+	});
 });
