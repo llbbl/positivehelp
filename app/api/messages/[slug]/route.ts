@@ -1,23 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import client from "@/lib/db";
 import { handleAPIError } from "@/lib/error-handler";
 import logger from "@/lib/logger";
+import { getMessageDetail } from "@/lib/message-detail";
 import { applyRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
-
 import { createRequestTiming, serverTimingHeader } from "@/lib/request-timing";
 
-const isString = (value: unknown): value is string => typeof value === "string";
-
-// Export the Message interface
-export interface Message {
-	id: number;
-	text: string;
-	date: string;
-	url: string;
-	authors: Array<{ id: number; name: string }>;
-}
+export type { Message } from "@/lib/message-detail";
 
 interface RouteContext {
 	params: Promise<{ slug: string }>;
@@ -60,86 +50,11 @@ async function readMessage(
 			return NextResponse.json({ error: "Invalid slug" }, { status: 400 });
 		}
 
-		// First get the current message's ID
-		const currentMessage = await timing.measure("lookup", () =>
-			client.execute({
-				sql: `SELECT id FROM messages WHERE slug = ?`,
-				args: [slug],
-			}),
-		);
-
-		if (!currentMessage.rows.length) {
+		const message = await timing.measure("db", () => getMessageDetail(slug));
+		if (!message) {
 			logger.warn("API Route: Message not found", { slug });
 			return NextResponse.json({ error: "Message not found" }, { status: 404 });
 		}
-
-		const currentId = currentMessage.rows[0].id;
-
-		const navigationResult = await timing.measure("navigation", () =>
-			client.execute({
-				sql: `
-        SELECT
-          (SELECT slug FROM messages WHERE id < ? ORDER BY id DESC LIMIT 1) as prevSlug,
-          (SELECT slug FROM messages WHERE id > ? ORDER BY id ASC LIMIT 1) as nextSlug
-      `,
-				args: [currentId, currentId],
-			}),
-		);
-
-		const navigation = {
-			prevSlug: navigationResult.rows[0].prevSlug,
-			nextSlug: navigationResult.rows[0].nextSlug,
-		};
-
-		// Get the message details
-		const result = await timing.measure("message", () =>
-			client.execute({
-				sql: `
-        SELECT
-          m.id,
-          m.msg as text,
-          m.slug as url,
-          m.date,
-          CASE
-            WHEN COUNT(a.id) = 0 THEN '[]'
-            ELSE CONCAT('[',
-                GROUP_CONCAT(
-                  CASE
-                    WHEN a.id IS NOT NULL THEN
-                      json_object('id', a.id, 'name', a.name)
-                    ELSE NULL
-                  END
-                )
-              ,']')
-            END as authors
-        FROM messages m
-        LEFT JOIN message_authors ma ON m.id = ma.messageId
-        LEFT JOIN authors a ON ma.authorId = a.id
-        WHERE m.slug = ?
-        GROUP BY m.id, m.msg, m.slug, m.date
-      `,
-				args: [slug],
-			}),
-		);
-
-		if (!result.rows.length) {
-			logger.warn("API Route: Full message details not found", { slug });
-			return NextResponse.json({ error: "Message not found" }, { status: 404 });
-		}
-
-		const row = result.rows[0];
-		const authors = isString(row.authors)
-			? JSON.parse(row.authors as string)
-			: [];
-
-		const message = {
-			id: row.id as number,
-			text: row.text as string,
-			date: row.date as string,
-			url: row.url as string,
-			authors,
-			navigation,
-		};
 
 		return NextResponse.json(message);
 	} catch (error) {
